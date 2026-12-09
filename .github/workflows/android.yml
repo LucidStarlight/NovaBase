@@ -1,0 +1,49 @@
+name: Build NovaBase
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: novabase-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install Android build tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0"'
+      - name: Reuse test signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: novabase-debug-key-v1
+      - name: Prepare source
+        run: |
+          mkdir "$RUNNER_TEMP/novabase"
+          if [[ -f NovaBase-starter.zip ]]; then
+            unzip -q NovaBase-starter.zip -d "$RUNNER_TEMP/novabase"
+          else
+            cp -R app build.gradle settings.gradle gradle.properties "$RUNNER_TEMP/novabase/"
+          fi
+      - name: Build Android APK
+        run: |
+          gradle -p "$RUNNER_TEMP/novabase" :app:assembleDebug
+          cp "$RUNNER_TEMP/novabase/app/build/outputs/apk/debug/app-debug.apk" NovaBase-test.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovaBase-test
+          path: NovaBase-test.apk
+          if-no-files-found: error
+          retention-days: 14
