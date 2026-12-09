@@ -1,16 +1,18 @@
 name: Build NovaBase
-
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
-
 concurrency:
   group: novabase-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   android:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -24,11 +26,6 @@ jobs:
           gradle-version: '8.9'
       - name: Install Android build tools
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0"'
-      - name: Reuse test signing key
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: novabase-debug-key-v1
       - name: Prepare source
         run: |
           mkdir "$RUNNER_TEMP/novabase"
@@ -40,7 +37,47 @@ jobs:
       - name: Build Android APK
         run: |
           gradle -p "$RUNNER_TEMP/novabase" :app:assembleDebug
-          cp "$RUNNER_TEMP/novabase/app/build/outputs/apk/debug/app-debug.apk" NovaBase-test.apk
+          cp "$RUNNER_TEMP/novabase/app/build/outputs/apk/debug/app-debug.apk" "$RUNNER_TEMP/signing-input.bin"
+      - name: Store APK for signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: intermediate-build-for-signing
+          path: ${{ runner.temp }}/signing-input.bin
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: intermediate-build-for-signing
+          path: input
+      - name: Install APK signing tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;34.0.0"'
+      - name: Sign and verify the phone update
+        env:
+          NOVABASE_SIGNING_KEY: ${{ secrets.NOVABASE_SIGNING_KEY }}
+          PUBLIC_CERTIFICATE: "MIIDwDCCAiigAwIBAgIQAY/lGsHuzhD7P/l8eiU26TANBgkqhkiG9w0BAQsFADAbMRkwFwYDVQQDExBOb3ZhQmFzZSBBbmRyb2lkMCAXDTI2MTIwODIxNTIyMVoYDzIwNjYxMjA5MjE1MjIxWjAbMRkwFwYDVQQDExBOb3ZhQmFzZSBBbmRyb2lkMIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAsLPeHc3416pGmD/yuVuS4DW1vs3qTr0GNcQtASyDaUWxiSoFQTl4VotByFcHrK4TJxu6P7rtB3Tyl2WzmYx1AaisUFxQDbOmDHo4tpr0+sLjyUMLknolqx7TxDOQnh0amS1kdk83j4gz+2WlhqtHWsXP+WffrROFKuSWJN6UBq7+M9YxvgSo5Dc+83o315hDrMWyLGGy2vJv5hkVEcl1roxtdvbsbQ3M1bTxplRX//r3YW4RYLOygL1f/LFKo7i8bJivWVm/6J6Hq36SOSnSrWq1gtpOYe7soRIU1CmJs8qVjZC+HNeQWIj0UqUw7SQR+H+uyrRBkJPY1Pj4ZYy5lxakYgzvSTeMvc2Iot7OuQWRMiiSX7j8OHLPeWe1/R1d10/znnDgtKbzEEeaFSD4RJ0xIwbBS24uvceBNkoLdtx7eSM8pPTfNPn3tEhJDbZ/lJ3PzYQVElET2/GJul+0733SqavNNi2Z+YCQTNic5RohD7fjBygLnvdFO0Zf9ooDAgMBAAEwDQYJKoZIhvcNAQELBQADggGBAJ3jut7m5bZGIKHRBlx23cmxcBzv3uy96LDssfjzko7+CxX9Fq01S7ScUW9mhCAVUA/XVDurv0iQ1TFrpdXF/daZpq/Ib21M6ECaRk6cpHPah/+blDOWUYw85xEA8tQxkoKUNtPouywWh3r2xca705n0h9d8IPa5Z6nB5nbwMErANYX/YJcQKCBSiiTSVuwO41V1iZrn2YXrpl5bi3SoXyk6hTQChdHg91NSdR2+Fe13CZ3kBKnwiaPVBan1kGbF7uAvO57qvFtX0jd9ZU5aDasbCvEg/D0CrjwmQrDDYMjx6EPp2Dn9AnjAE/WjKXAGT2Ljf1seRbwWHtr6DVqTuAqinkmVFgTaIeNV/MRjIBUluMzGPu3VjWqLRBFkWHZXu4Pu8rHXHMxill446qC1Kf35FOKhEEW5cwnxbD3/915qoF+7+jQC6Jgsjyu304Wg9+HKq/T9lX3o6h0U9iif3d9328u7Vup1rdojF1KyMju87sdJNw48r8IOtRuY6UP/pw=="
+          EXPECTED_SHA256: "3073593b8680bee0bc8768373cb43b9ae8292bea7a2c21d4766973daaf313be8"
+        run: |
+          set -euo pipefail
+          : "${NOVABASE_SIGNING_KEY:?Set the NovaBase repository secret before building.}"
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          printf '%s' "$NOVABASE_SIGNING_KEY" | base64 --decode > "$scratch/key.der"
+          unset NOVABASE_SIGNING_KEY
+          printf '%s' "$PUBLIC_CERTIFICATE" | base64 --decode > "$scratch/cert.der"
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          "$signer" sign --key "$scratch/key.der" --cert "$scratch/cert.der" \
+            --v4-signing-enabled false --out NovaBase-test.apk input/signing-input.bin
+          "$signer" verify --print-certs NovaBase-test.apk > "$scratch/verification"
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$scratch/verification")
+          [[ "$actual" == "$EXPECTED_SHA256" ]] || { echo "Unexpected NovaBase signing certificate."; exit 1; }
+          echo "Verified NovaBase certificate $actual"
       - uses: actions/upload-artifact@v4
         with:
           name: NovaBase-test
